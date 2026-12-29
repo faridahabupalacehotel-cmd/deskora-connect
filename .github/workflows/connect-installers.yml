@@ -14,7 +14,7 @@ env:
   QT_QPA_PLATFORM: offscreen
   PYTHONUTF8: '1'
   SOURCE_ZIP: ${{ github.workspace }}/DeskoraConnect-0.4.0-source.zip
-  SOURCE_ZIP_SHA256: c80e7ba7bc45d517a1cb8754f41e9c507acc514d625c2e1a6af73d3c7c17b46c
+  SOURCE_ZIP_SHA256: f2a18948f5562cf6e9f68e09e4bed6142d3de0c0859a4c6f60045bee0f58541f
 
 jobs:
   installers:
@@ -135,10 +135,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y libegl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0
       - name: Install pinned build dependencies
-        run: python -I -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: -r ${{ matrix.requirements }}
+        run: >-
+          python -I -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: -r ${{ matrix.requirements }}
       - name: Install supported integration-test dependencies
         if: matrix.architecture != 'x86'
-        run: python -I -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: -r apps/connect/tests/requirements.txt
+        run: >-
+          python -I -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: -r apps/connect/tests/requirements.txt
       - name: Run source tests
         working-directory: source/DeskoraConnect-0.4.0/apps/connect
         run: python -m unittest discover -s tests -v
