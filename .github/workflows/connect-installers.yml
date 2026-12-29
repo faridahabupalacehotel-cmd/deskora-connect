@@ -14,7 +14,7 @@ env:
   QT_QPA_PLATFORM: offscreen
   PYTHONUTF8: '1'
   SOURCE_ZIP: ${{ github.workspace }}/DeskoraConnect-0.4.0-source.zip
-  SOURCE_ZIP_SHA256: 859d7c41a773d4f00f1c24ee8d7f7845b00b337454d8d234ca80c903228efbd8
+  SOURCE_ZIP_SHA256: 30dc4a3ab5d715899ca52098632c0e76d1b0e2d374371bec7b5ee6747965f7b5
 
 jobs:
   installers:
@@ -49,7 +49,7 @@ jobs:
           - platform: macos
             architecture: x64
             package_architecture: x86_64
-            runner: macos-15-intel
+            runner: macos-26-intel
             binding: pyside6
             requirements: apps/connect/requirements-build.txt
             bundle: DeskoraConnect.app

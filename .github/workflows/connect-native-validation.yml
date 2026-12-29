@@ -1,0 +1,223 @@
+name: Validate Deskora Connect native installers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: source/DeskoraConnect-0.4.0
+
+env:
+  QT_QPA_PLATFORM: offscreen
+  PYTHONUTF8: '1'
+  SOURCE_ZIP: ${{ github.workspace }}/DeskoraConnect-0.4.0-source.zip
+  SOURCE_ZIP_SHA256: 30dc4a3ab5d715899ca52098632c0e76d1b0e2d374371bec7b5ee6747965f7b5
+
+jobs:
+  installers:
+    name: ${{ matrix.platform }} ${{ matrix.architecture }}
+    if: github.event.repository.private == false
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            architecture: x64
+            package_architecture: x86_64
+            runner: ubuntu-22.04
+            binding: pyside6
+            requirements: apps/connect/requirements-build.txt
+            bundle: DeskoraConnect
+            executable: DeskoraConnect/DeskoraConnect
+          - platform: macos
+            architecture: x64
+            package_architecture: x86_64
+            runner: macos-26-intel
+            binding: pyside6
+            requirements: apps/connect/requirements-build.txt
+            bundle: DeskoraConnect.app
+            executable: DeskoraConnect.app/Contents/MacOS/DeskoraConnect
+          - platform: macos
+            architecture: arm64
+            package_architecture: arm64
+            runner: macos-26
+            binding: pyside6
+            requirements: apps/connect/requirements-build.txt
+            bundle: DeskoraConnect.app
+            executable: DeskoraConnect.app/Contents/MacOS/DeskoraConnect
+    env:
+      DESKORA_QT_BINDING: ${{ matrix.binding }}
+      BUILD_OUTPUT: ${{ github.workspace }}/artifacts/ci-${{ matrix.platform }}-${{ matrix.architecture }}
+      BUNDLE_EXECUTABLE: ${{ matrix.executable }}
+      TARGET_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.15'
+          architecture: ${{ matrix.architecture }}
+      - name: Verify and safely unpack the canonical source archive
+        working-directory: ${{ github.workspace }}
+        shell: python
+        run: |
+          import hashlib
+          import os
+          from pathlib import Path, PurePosixPath
+          import shutil
+          import stat
+          import zipfile
+
+          archive = Path(os.environ['SOURCE_ZIP'])
+          actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if actual != os.environ['SOURCE_ZIP_SHA256']:
+              raise RuntimeError('Canonical source archive SHA-256 mismatch')
+          destination = Path('source')
+          if destination.exists() or destination.is_symlink():
+              raise RuntimeError('Extraction destination must be new')
+          with zipfile.ZipFile(archive) as source:
+              entries = source.infolist()
+              if not entries or sum(info.file_size for info in entries) > 128 * 1024 * 1024:
+                  raise RuntimeError('Unexpected source archive size')
+              seen = set()
+              for info in entries:
+                  name = info.orig_filename
+                  relative = PurePosixPath(name)
+                  parts = name.rstrip('/').split('/')
+                  mode = (info.external_attr >> 16) & 0xffff
+                  if (not name or chr(92) in name or chr(0) in name or ':' in name
+                          or relative.is_absolute() or any(part in ('', '.', '..') for part in parts)
+                          or not parts or parts[0] != 'DeskoraConnect-0.4.0'
+                          or stat.S_ISLNK(mode) or stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR)
+                          or info.flag_bits & 1):
+                      raise RuntimeError('Unsafe source archive member')
+                  normalized = '/'.join(parts).casefold()
+                  if normalized in seen:
+                      raise RuntimeError('Duplicate source archive member')
+                  seen.add(normalized)
+              destination.mkdir()
+              root = destination.resolve()
+              for info in entries:
+                  target = destination.joinpath(*PurePosixPath(info.orig_filename).parts)
+                  if not target.resolve().is_relative_to(root):
+                      raise RuntimeError('Source archive member escaped its destination')
+                  if info.is_dir():
+                      target.mkdir(parents=True, exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with source.open(info) as reader, target.open('xb') as writer:
+                          shutil.copyfileobj(reader, writer)
+          project = destination / 'DeskoraConnect-0.4.0'
+          if not (project / 'scripts/freeze_connect.py').is_file() or not (project / 'LICENSE').is_file():
+              raise RuntimeError('Canonical source archive is incomplete')
+          print('Verified and extracted canonical Deskora Connect 0.4.0 source')
+      - name: Prepare Linux Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libegl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0
+      - name: Install pinned build dependencies
+        run: >-
+          python -I -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: -r ${{ matrix.requirements }}
+      - name: Install supported integration-test dependencies
+        if: matrix.architecture != 'x86' && !(matrix.platform == 'macos' && matrix.architecture == 'x64')
+        run: >-
+          python -I -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: -r apps/connect/tests/requirements.txt
+      - name: Build current integration-test dependency on Intel Mac
+        if: matrix.platform == 'macos' && matrix.architecture == 'x64'
+        run: |
+          rustc --version
+          OPENSSL_STATIC=1 OPENSSL_DIR="$(brew --prefix openssl@3)" python -I -m pip --isolated install --index-url https://pypi.org/simple --no-binary=cryptography -r apps/connect/tests/requirements.txt
+      - name: Run source tests
+        working-directory: source/DeskoraConnect-0.4.0/apps/connect
+        run: python -m unittest discover -s tests -v
+      - name: Build native Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler)) { throw 'Inno Setup 6 compiler is required.' }
+          python scripts/build_connect_installers.py --architecture ${{ matrix.architecture }} --output $env:BUILD_OUTPUT --iscc $compiler
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Freeze native Linux or macOS runtime
+        if: runner.os != 'Windows'
+        run: python scripts/freeze_connect.py --platform ${{ matrix.platform }} --architecture ${{ matrix.architecture }} --output "$BUILD_OUTPUT/frozen"
+      - name: Exercise the frozen runtime and retain corresponding source
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          base = Path(os.environ['BUILD_OUTPUT']).resolve()
+          executable = base / 'frozen/bundle' / os.environ['BUNDLE_EXECUTABLE']
+          report = base / 'native-self-check.json'
+          subprocess.run([str(executable), '--self-check', str(report)], check=True, timeout=120)
+          result = json.loads(report.read_text(encoding='utf-8'))
+          assert result['passed'] and result['frozen'], result
+          assert result['qt_binding'].lower() == os.environ['DESKORA_QT_BINDING'], result
+          archive = base / 'DeskoraConnect-0.4.0-source.zip'
+          if not archive.exists():
+              shutil.copyfile(os.environ['SOURCE_ZIP'], archive)
+          if hashlib.sha256(archive.read_bytes()).hexdigest() != os.environ['SOURCE_ZIP_SHA256']:
+              raise RuntimeError('Packaged corresponding source differs from the canonical archive')
+      - name: Package native Linux or macOS installer
+        if: runner.os != 'Windows'
+        run: >-
+          python scripts/package_connect_unix.py
+          --platform ${{ matrix.platform }}
+          --architecture ${{ matrix.package_architecture }}
+          --bundle "$BUILD_OUTPUT/frozen/bundle/${{ matrix.bundle }}"
+          --source-archive "$BUILD_OUTPUT/DeskoraConnect-0.4.0-source.zip"
+          --output "$BUILD_OUTPUT/installers"
+          --version 0.4.0
+      - name: Install and remove the native Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts/verify_connect_installation.py "$env:BUILD_OUTPUT/DeskoraConnect-0.4.0-windows-${{ matrix.architecture }}-setup.exe" --architecture ${{ matrix.architecture }} --output "$env:BUILD_OUTPUT/installation-check"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify native Unix installation and packaged loopback protocols
+        if: runner.os != 'Windows'
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          base = Path(os.environ['BUILD_OUTPUT']).resolve()
+          target = os.environ['TARGET_PLATFORM']
+          suffix = '*.deb' if target == 'linux' else '*.dmg'
+          packages = list((base / 'installers').glob(suffix))
+          assert len(packages) == 1, packages
+          bundle = (base / 'frozen/bundle/DeskoraConnect' if target == 'linux' else
+                    base / 'installers/staging/image/Deskora Connect.app')
+          subprocess.run([sys.executable, 'scripts/verify_connect_unix_installation.py',
+                          '--platform', target, '--architecture', '${{ matrix.architecture }}',
+                          '--bundle', str(bundle), '--package', str(packages[0]),
+                          '--output', str(base / 'installation-check')], check=True)
+      - name: Retain packages, matching source and evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: DeskoraConnect-0.4.0-${{ matrix.platform }}-${{ matrix.architecture }}
+          path: |
+            ${{ env.BUILD_OUTPUT }}/*-setup.exe
+            ${{ env.BUILD_OUTPUT }}/*-source.zip
+            ${{ env.BUILD_OUTPUT }}/*receipt.json
+            ${{ env.BUILD_OUTPUT }}/native-self-check.json
+            ${{ env.BUILD_OUTPUT }}/frozen/freeze-receipt.json
+            ${{ env.BUILD_OUTPUT }}/installers/*.deb
+            ${{ env.BUILD_OUTPUT }}/installers/*.tar.gz
+            ${{ env.BUILD_OUTPUT }}/installers/*.dmg
+            ${{ env.BUILD_OUTPUT }}/installers/package-receipt.json
+            ${{ env.BUILD_OUTPUT }}/installation-check/*.json
+          if-no-files-found: error
+          retention-days: 14
