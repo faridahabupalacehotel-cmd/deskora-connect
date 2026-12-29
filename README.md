@@ -12,7 +12,7 @@
 قيمة SHA-256 للأرشيف المطابق:
 
 ```text
-f2a18948f5562cf6e9f68e09e4bed6142d3de0c0859a4c6f60045bee0f58541f
+7b48e2d011f4c308bd1b013e83dce33d7749ec1a05243c296e7219c422b7916c
 ```
 
 يمكن تشغيل وصفة البناء يدويًا من **Actions → Build Deskora Connect installers
