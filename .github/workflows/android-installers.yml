@@ -11,7 +11,7 @@ env:
   ANDROID_AVD_HOME: ${{ github.workspace }}/android-avd
   ANDROID_EMULATOR_HOME: ${{ github.workspace }}/android-emulator-home
   ANDROID_ADB_SERVER_PORT: '15037'
-  SOURCE_SHA256: 785f80fcd71d49f3dbe6a734c88d1df2947d96f02e10f6bc2100463b5145c964
+  SOURCE_SHA256: d520f0b23a62fa170f2bf857b061b37be1109dc2f6295c2e371c2b898771d46d
   RELEASE_APK: ${{ github.workspace }}/DeskoraConnect-0.4.0-android.apk
   RELEASE_SHA256: 280bf39cb9efb62f4b397b48bfb91a3ab5a0d0dfb07003281551117be013b929
 jobs:
@@ -76,7 +76,7 @@ jobs:
       - name: Install test-only loopback peer dependencies
         run: >-
           python -I -m pip --isolated install --index-url https://pypi.org/simple
-          --only-binary=:all: -r tests/requirements.txt
+          --only-binary=:all: --no-binary=pyftpdlib -r tests/requirements.txt
       - name: Compile actual APK and isolated ART and native UI tests
         run: |
           python build_android.py --sdk "$ANDROID_HOME" --java "$JAVA_HOME" --android-user-home "$ANDROID_USER_HOME" --output build-ci
