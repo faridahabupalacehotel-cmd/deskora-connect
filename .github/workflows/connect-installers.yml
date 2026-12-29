@@ -14,7 +14,7 @@ env:
   QT_QPA_PLATFORM: offscreen
   PYTHONUTF8: '1'
   SOURCE_ZIP: ${{ github.workspace }}/DeskoraConnect-0.4.0-source.zip
-  SOURCE_ZIP_SHA256: f2a18948f5562cf6e9f68e09e4bed6142d3de0c0859a4c6f60045bee0f58541f
+  SOURCE_ZIP_SHA256: 7b48e2d011f4c308bd1b013e83dce33d7749ec1a05243c296e7219c422b7916c
 
 jobs:
   installers:
