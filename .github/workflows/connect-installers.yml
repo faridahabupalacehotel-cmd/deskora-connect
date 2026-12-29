@@ -14,7 +14,7 @@ env:
   QT_QPA_PLATFORM: offscreen
   PYTHONUTF8: '1'
   SOURCE_ZIP: ${{ github.workspace }}/DeskoraConnect-0.4.0-source.zip
-  SOURCE_ZIP_SHA256: 7b48e2d011f4c308bd1b013e83dce33d7749ec1a05243c296e7219c422b7916c
+  SOURCE_ZIP_SHA256: 859d7c41a773d4f00f1c24ee8d7f7845b00b337454d8d234ca80c903228efbd8
 
 jobs:
   installers:
@@ -57,7 +57,7 @@ jobs:
           - platform: macos
             architecture: arm64
             package_architecture: arm64
-            runner: macos-15
+            runner: macos-26
             binding: pyside6
             requirements: apps/connect/requirements-build.txt
             bundle: DeskoraConnect.app
@@ -138,9 +138,14 @@ jobs:
         run: >-
           python -I -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: -r ${{ matrix.requirements }}
       - name: Install supported integration-test dependencies
-        if: matrix.architecture != 'x86'
+        if: matrix.architecture != 'x86' && !(matrix.platform == 'macos' && matrix.architecture == 'x64')
         run: >-
           python -I -m pip --isolated install --index-url https://pypi.org/simple --only-binary=:all: -r apps/connect/tests/requirements.txt
+      - name: Build current integration-test dependency on Intel Mac
+        if: matrix.platform == 'macos' && matrix.architecture == 'x64'
+        run: |
+          rustc --version
+          OPENSSL_STATIC=1 OPENSSL_DIR="$(brew --prefix openssl@3)" python -I -m pip --isolated install --index-url https://pypi.org/simple --no-binary=cryptography -r apps/connect/tests/requirements.txt
       - name: Run source tests
         working-directory: source/DeskoraConnect-0.4.0/apps/connect
         run: python -m unittest discover -s tests -v
@@ -186,6 +191,31 @@ jobs:
           --source-archive "$BUILD_OUTPUT/DeskoraConnect-0.4.0-source.zip"
           --output "$BUILD_OUTPUT/installers"
           --version 0.4.0
+      - name: Install and remove the native Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts/verify_connect_installation.py "$env:BUILD_OUTPUT/DeskoraConnect-0.4.0-windows-${{ matrix.architecture }}-setup.exe" --architecture ${{ matrix.architecture }} --output "$env:BUILD_OUTPUT/installation-check"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify native Unix installation and packaged loopback protocols
+        if: runner.os != 'Windows'
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          base = Path(os.environ['BUILD_OUTPUT']).resolve()
+          target = os.environ['TARGET_PLATFORM']
+          suffix = '*.deb' if target == 'linux' else '*.dmg'
+          packages = list((base / 'installers').glob(suffix))
+          assert len(packages) == 1, packages
+          bundle = (base / 'frozen/bundle/DeskoraConnect' if target == 'linux' else
+                    base / 'installers/staging/image/Deskora Connect.app')
+          subprocess.run([sys.executable, 'scripts/verify_connect_unix_installation.py',
+                          '--platform', target, '--architecture', '${{ matrix.architecture }}',
+                          '--bundle', str(bundle), '--package', str(packages[0]),
+                          '--output', str(base / 'installation-check')], check=True)
       - name: Retain packages, matching source and evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -200,5 +230,6 @@ jobs:
             ${{ env.BUILD_OUTPUT }}/installers/*.tar.gz
             ${{ env.BUILD_OUTPUT }}/installers/*.dmg
             ${{ env.BUILD_OUTPUT }}/installers/package-receipt.json
+            ${{ env.BUILD_OUTPUT }}/installation-check/*.json
           if-no-files-found: error
           retention-days: 14
