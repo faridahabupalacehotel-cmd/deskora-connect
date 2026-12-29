@@ -1,0 +1,159 @@
+name: Build and test Deskora Android
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    working-directory: source/DeskoraConnectAndroid-0.4.0
+env:
+  ANDROID_USER_HOME: ${{ github.workspace }}/android-user-home
+  ANDROID_AVD_HOME: ${{ github.workspace }}/android-avd
+  ANDROID_EMULATOR_HOME: ${{ github.workspace }}/android-emulator-home
+  ANDROID_ADB_SERVER_PORT: '15037'
+  SOURCE_SHA256: 7dd8b79895458838a365781c27cdc8abd77471771effab5e8f0095d43c090923
+  RELEASE_APK: ${{ github.workspace }}/DeskoraConnect-0.4.0-android.apk
+  RELEASE_SHA256: 280bf39cb9efb62f4b397b48bfb91a3ab5a0d0dfb07003281551117be013b929
+jobs:
+  android:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [28, 36]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15'
+      - name: Verify and unpack Android corresponding source
+        working-directory: ${{ github.workspace }}
+        shell: python
+        run: |
+          import hashlib, os, stat, zipfile
+          from pathlib import Path, PurePosixPath
+          archive=Path('DeskoraConnect-0.4.0-android-source.zip')
+          assert hashlib.sha256(archive.read_bytes()).hexdigest()==os.environ['SOURCE_SHA256'], 'Source SHA mismatch'
+          destination=Path('source')
+          assert not destination.exists()
+          with zipfile.ZipFile(archive) as z:
+              seen=set()
+              for info in z.infolist():
+                  name=info.orig_filename
+                  parts=name.rstrip('/').split('/')
+                  assert not PurePosixPath(name).is_absolute() and chr(92) not in name and ':' not in name and chr(0) not in name
+                  assert parts[0]=='DeskoraConnectAndroid-0.4.0' and all(p not in ('','.','..') for p in parts)
+                  assert not stat.S_ISLNK(info.external_attr>>16) and not info.flag_bits&1
+                  assert name.casefold() not in seen
+                  seen.add(name.casefold())
+              destination.mkdir()
+              for info in z.infolist():
+                  target=destination.joinpath(*PurePosixPath(info.orig_filename).parts)
+                  assert target.resolve().is_relative_to(destination.resolve())
+                  if info.is_dir():target.mkdir(parents=True,exist_ok=True)
+                  else:
+                      target.parent.mkdir(parents=True,exist_ok=True)
+                      with target.open('xb') as out:out.write(z.read(info))
+      - name: Prepare existing hosted JDK and official SDK components
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          test -x "$JAVA_HOME/bin/javac"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "system-images;android-${{ matrix.api }};default;x86_64" < /dev/null
+          mkdir -p "$ANDROID_USER_HOME" "$ANDROID_AVD_HOME" "$ANDROID_EMULATOR_HOME"
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+      - name: Install test-only loopback peer dependencies
+        run: >-
+          python -I -m pip --isolated install --index-url https://pypi.org/simple
+          --only-binary=:all: -r tests/requirements.txt
+      - name: Compile actual APK and isolated ART and native UI tests
+        run: |
+          python build_android.py --sdk "$ANDROID_HOME" --java "$JAVA_HOME" --android-user-home "$ANDROID_USER_HOME" --output build-ci
+          python tests/build_art_harness.py --sdk "$ANDROID_HOME" --java "$JAVA_HOME" --output art-ci
+          python tests/build_instrumentation.py --sdk "$ANDROID_HOME" --java "$JAVA_HOME" --android-user-home "$ANDROID_USER_HOME" --output ui-ci
+      - name: Start a fresh owned Android emulator
+        run: |
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --name DeskoraConnectCI --package "system-images;android-${{ matrix.api }};default;x86_64" --path "$ANDROID_AVD_HOME/DeskoraConnectCI.avd"
+          "$ANDROID_HOME/platform-tools/adb" -P 15037 start-server
+          nohup "$ANDROID_HOME/emulator/emulator" -avd DeskoraConnectCI -port 5580 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -accel on -memory 2048 > emulator.log 2>&1 &
+          echo "$!" > emulator.pid
+          ready=0
+          for attempt in $(seq 1 180); do
+            "$ANDROID_HOME/platform-tools/adb" -P 15037 connect 127.0.0.1:5581 > /dev/null 2>&1 || true
+            if [ "$("$ANDROID_HOME/platform-tools/adb" -P 15037 -s 127.0.0.1:5581 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = '1' ]; then ready=1; break; fi
+            sleep 2
+          done
+          if [ "$ready" != '1' ]; then tail -100 emulator.log; exit 1; fi
+          test "$("$ANDROID_HOME/platform-tools/adb" -P 15037 -s 127.0.0.1:5581 shell getprop ro.kernel.qemu | tr -d '\r')" = '1'
+          "$ANDROID_HOME/platform-tools/adb" -P 15037 -s 127.0.0.1:5581 shell input keyevent 82
+      - name: Test actual Android ART network adapters and host trust
+        run: |
+          "$ANDROID_HOME/platform-tools/adb" -P 15037 -s 127.0.0.1:5581 push art-ci/deskora-core-tests.jar /data/local/tmp/deskora-core-tests.jar
+          dexsha=$(python -c "import json; print(json.load(open('art-ci/build-receipt.json'))['test_dex_sha256'])")
+          python tests/run_android_protocol_checks.py --adb "$ANDROID_HOME/platform-tools/adb" --server-port 15037 --serial 127.0.0.1:5581 --expected-api ${{ matrix.api }} --device-dex /data/local/tmp/deskora-core-tests.jar --expected-dex-sha256 "$dexsha" --fixture-root tests/fixtures --output art-verification
+      - name: Install and exercise the native Android UI
+        run: |
+          "$ANDROID_HOME/platform-tools/adb" -P 15037 -s 127.0.0.1:5581 install build-ci/DeskoraConnect-0.4.0-android-debug.apk
+          "$ANDROID_HOME/platform-tools/adb" -P 15037 -s 127.0.0.1:5581 install -t ui-ci/deskora-ui-tests.apk
+          "$ANDROID_HOME/platform-tools/adb" -P 15037 -s 127.0.0.1:5581 shell am instrument -w com.deskora.connect.mobile.test/com.deskora.connect.mobile.test.SmokeInstrumentation | tee native-ui.log
+          grep -q 'deskora_result=PASS' native-ui.log
+          "$ANDROID_HOME/platform-tools/adb" -P 15037 -s 127.0.0.1:5581 pull /sdcard/Android/data/com.deskora.connect.mobile/files/deskora-android-home.png native-android-home.png
+          "$ANDROID_HOME/platform-tools/adb" -P 15037 -s 127.0.0.1:5581 uninstall com.deskora.connect.mobile.test
+          "$ANDROID_HOME/platform-tools/adb" -P 15037 -s 127.0.0.1:5581 uninstall com.deskora.connect.mobile
+      - name: Install and launch the exact delivered release APK
+        shell: python
+        run: |
+          import hashlib, json, os, subprocess, time, zipfile
+          from pathlib import Path
+          release=Path(os.environ['RELEASE_APK'])
+          expected=os.environ['RELEASE_SHA256']
+          assert hashlib.sha256(release.read_bytes()).hexdigest()==expected, 'Delivered release SHA mismatch'
+          def contents(path):
+              with zipfile.ZipFile(path) as z:
+                  return {i.filename:hashlib.sha256(z.read(i)).hexdigest() for i in z.infolist() if not i.is_dir() and not i.filename.upper().startswith('META-INF/')}
+          payload_matches=contents(release)==contents(Path('build-ci/DeskoraConnect-0.4.0-android-debug.apk'))
+          adb=str(Path(os.environ['ANDROID_HOME'])/'platform-tools/adb')
+          def device(*args,check=True):
+              return subprocess.run([adb,'-P','15037','-s','127.0.0.1:5581',*args],check=check,capture_output=True,text=True,timeout=90)
+          assert device('shell','getprop','ro.kernel.qemu').stdout.strip()=='1'
+          package='com.deskora.connect.mobile'
+          before=device('logcat','-d','-b','crash').stdout
+          report={'release_sha256':expected,'debug_and_release_non_signing_zip_payload_identical':payload_matches,'physical_phone_used':False}
+          try:
+              device('uninstall',package,check=False)
+              report['install_output']=device('install',str(release)).stdout
+              report['launch_output']=device('shell','am','start','-W','-n',package+'/.MainActivity').stdout
+              time.sleep(3)
+              report['pid']=device('shell','pidof',package,check=False).stdout.strip()
+              report['activity_visible']=package in device('shell','dumpsys','activity','activities').stdout
+              after=device('logcat','-d','-b','crash').stdout
+              fresh=after[len(before):] if after.startswith(before) else after
+              report['application_crash_observed']='Process: '+package in fresh
+              report['passed']=bool(report['pid']) and report['activity_visible'] and not report['application_crash_observed'] and payload_matches
+          finally:
+              report['uninstall_output']=device('uninstall',package,check=False).stdout
+              Path('exact-release-verification.json').write_text(json.dumps(report,indent=2)+'\n')
+          assert report['passed'], report
+      - name: Retain APKs, source binding, native evidence and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DeskoraConnect-Android-0.4.0-API${{ matrix.api }}
+          path: |
+            source/DeskoraConnectAndroid-0.4.0/build-ci/*.apk
+            source/DeskoraConnectAndroid-0.4.0/build-ci/build-receipt.json
+            source/DeskoraConnectAndroid-0.4.0/build-ci/build.log
+            source/DeskoraConnectAndroid-0.4.0/art-ci/build-receipt.json
+            source/DeskoraConnectAndroid-0.4.0/art-verification/*.json
+            source/DeskoraConnectAndroid-0.4.0/art-verification/*.log
+            source/DeskoraConnectAndroid-0.4.0/native-ui.log
+            source/DeskoraConnectAndroid-0.4.0/native-android-home.png
+            source/DeskoraConnectAndroid-0.4.0/exact-release-verification.json
+            source/DeskoraConnectAndroid-0.4.0/emulator.log
+          retention-days: 14
+          if-no-files-found: warn
